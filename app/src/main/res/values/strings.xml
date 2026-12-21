@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">DohFrag</string>
+    <string name="vpn_notification_channel_name">DohFrag VPN 服务</string>
+    <string name="vpn_notification_title">DohFrag 运行中</string>
+    <string name="vpn_notification_text">Rust 双栈 DoH + 分片代理运行中</string>
+    <string name="vpn_notification_stop">断开</string>
+</resources>

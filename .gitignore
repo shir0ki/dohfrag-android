@@ -1,0 +1,14 @@
+*.iml
+.gradle/
+.idea/
+local.properties
+build/
+app/build/
+captures/
+.externalNativeBuild/
+.cxx/
+rust-core/target/
+rust-core/tmp/
+rust-core/.cargo/config.toml
+*.keystore
+*.jks
