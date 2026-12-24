@@ -66,7 +66,7 @@ impl DohClient {
         }
 
         let start = Instant::now();
-        let result = self
+        let mut result = self
             .http
             .post(doh_url)
             .header("Content-Type", "application/dns-message")
@@ -74,6 +74,23 @@ impl DohClient {
             .body(query.to_vec())
             .send()
             .await;
+
+        // If a pooled HTTP/2 connection went stale after 4G/5G/Wi-Fi switch, retry once on a fresh client
+        if result.is_err() {
+            if let Ok(fresh) = reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(6))
+                .build()
+            {
+                result = fresh
+                    .post(doh_url)
+                    .header("Content-Type", "application/dns-message")
+                    .header("Accept", "application/dns-message")
+                    .body(query.to_vec())
+                    .send()
+                    .await;
+            }
+        }
 
         let out = match result {
             Ok(resp) => {

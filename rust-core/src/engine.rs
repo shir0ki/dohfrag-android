@@ -6,7 +6,7 @@ use netstack_smoltcp::StackBuilder;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::os::unix::io::{FromRawFd, RawFd};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -73,35 +73,90 @@ pub async fn run_engine(
         }
     }
 
+    // Wakeup pipe so the blocking TUN reader thread exits within <1ms on shutdown and releases read_fd immediately
+    let mut wake_fds = [-1i32; 2];
+    if unsafe { libc::pipe(wake_fds.as_mut_ptr()) } != 0 {
+        cb.log(LOG_ERROR, "pipe() 创建失败");
+        unsafe {
+            libc::close(read_fd);
+            libc::close(write_fd);
+        }
+        return;
+    }
+    let wake_rx = wake_fds[0];
+    let wake_tx = wake_fds[1];
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let reader_stop = stop_flag.clone();
+
     let (mut stack_sink, mut stack_stream) = stack.split();
     let (tun_in_tx, mut tun_in_rx) = mpsc::channel::<Vec<u8>>(512);
     let (tun_out_tx, mut tun_out_rx) = mpsc::channel::<Vec<u8>>(512);
 
-    // Blocking TUN reader thread
-    std::thread::spawn(move || {
-        use std::io::{ErrorKind, Read};
-        let mut file = unsafe { std::fs::File::from_raw_fd(read_fd) };
+    // Poll-driven TUN reader thread: 0% idle CPU, instant <1ms exit on shutdown (prevents zombie tun0)
+    let reader_thread = std::thread::spawn(move || {
         let mut buf = vec![0u8; 4096];
+        let mut pfds = [
+            libc::pollfd {
+                fd: read_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake_rx,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+
         loop {
-            match file.read(&mut buf) {
-                Ok(n) if n > 0 => {
-                    if tun_in_tx.blocking_send(buf[..n].to_vec()).is_err() {
-                        break;
-                    }
-                }
-                Ok(_) => break,
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(1));
+            if reader_stop.load(Ordering::Acquire) {
+                break;
+            }
+            pfds[0].revents = 0;
+            pfds[1].revents = 0;
+            let ret = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+            if ret < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
                     continue;
                 }
-                Err(_) => break,
+                break;
             }
+            if (pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                break;
+            }
+            if (pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                break;
+            }
+            if (pfds[0].revents & libc::POLLIN) != 0 {
+                let n = unsafe {
+                    libc::read(read_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
+                };
+                if n > 0 {
+                    if tun_in_tx.blocking_send(buf[..n as usize].to_vec()).is_err() {
+                        break;
+                    }
+                } else if n == 0 {
+                    break;
+                } else {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted
+                        || err.kind() == std::io::ErrorKind::WouldBlock
+                    {
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+        unsafe {
+            libc::close(read_fd);
+            libc::close(wake_rx);
         }
     });
 
     // Blocking TUN writer thread
-    std::thread::spawn(move || {
+    let writer_thread = std::thread::spawn(move || {
         use std::io::{ErrorKind, Write};
         let mut file = unsafe { std::fs::File::from_raw_fd(write_fd) };
         while let Some(pkt) = tun_out_rx.blocking_recv() {
@@ -283,11 +338,24 @@ pub async fn run_engine(
 
     let _ = (&mut shutdown_rx).await;
 
+    // Wake and join TUN reader/writer threads immediately so all dup'd tun_fd handles are closed cleanly
+    stop_flag.store(true, Ordering::Release);
+    unsafe {
+        let b: u8 = 1;
+        let _ = libc::write(wake_tx, &b as *const u8 as *const libc::c_void, 1);
+        libc::close(wake_tx);
+    }
+
     pump_in.abort();
     pump_out.abort();
     stats_ticker.abort();
     if let Some(t) = tcp_task { t.abort(); }
     if let Some(u) = udp_task { u.abort(); }
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = reader_thread.join();
+        let _ = writer_thread.join();
+    })
+    .await;
     cb.on_active_tcp(0);
 }
 
